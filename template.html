@@ -77,6 +77,7 @@ h2 { font-size: 14px; font-weight: 600; margin: 0; display: flex; align-items: c
 .big { font-size: 34px; font-weight: 600; line-height: 1.2; margin-top: 4px; }
 .last { margin-top: 8px; font-size: 14px; }
 .chart { position: relative; }
+.empty { margin: 0; height: 100%; min-height: 72px; display: flex; align-items: center; padding: 12px 16px; border-radius: 4px; background: var(--off); color: var(--ink-2); font-size: 14px; }
 .chart svg { display: block; width: 100%; }
 svg text { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
 .tip { position: absolute; top: 0; pointer-events: none; background: var(--raised); border: 1px solid var(--axis); border-radius: 4px; padding: 6px 10px; font-size: 13px; white-space: nowrap; z-index: 1; }
@@ -191,7 +192,7 @@ const D = /*DATA*/null;
 const METRICS = {
   total: { name: "Total downloads", last: "last downloaded ", none: "" },
   unique: { name: "Unique downloads", last: "last new one ", none: "no new one seen yet" },
-  endorsements: { name: "Endorsements", last: "last endorsed ", none: "no new one seen yet" },
+  endorsements: { name: "Endorsements", last: "last endorsed ", none: "none yet" },
 };
 const PROFILE = "https://www.nexusmods.com/profile/dCharisma1/mods";
 const UNITS = { minutes: 60, hours: 3600, days: 86400, weeks: 604800, months: 0, years: 0 };
@@ -299,6 +300,7 @@ function daySlots(count) {
   });
 }
 function wasRead(metric, slot) {
+  if (metric === "endorsements") return !!slot.first || slot.from <= D.checked;
   if (!slot.first) return D.read[metric].some(t => t >= slot.from && t < slot.to);
   return metric === "total" || isoDay(new Date(D.started[metric] * 1000)) <= slot.last;
 }
@@ -309,6 +311,29 @@ const gain = (series, all) => sum(all.map(s => gainIn(series, s)));
 
 const span = (metric, all, p) => !(metric === "total" && all[0].first) &&
   D.started[metric] > (all[0].from || all[0].date / 1000) ? "since tracking began" : "in the " + p.name;
+
+// Before tracking began Nexus only has the unique total on the first of each month. While tracking is
+// younger than a period of 4 weeks or more, the unique downloads are therefore shown by whole month.
+function uniqueMonths(all) {
+  const began = isoDay(new Date(D.started.unique * 1000));
+  if (!all[0].first || all[0].first >= began || dayDate(D.today) - all[0].date < 27 * 86400000) return null;
+  const oldest = D.mods.map(m => m.created).sort()[0], start = dayDate(all[0].first > oldest ? all[0].first : oldest), months = [];
+  for (let d = new Date(start.getFullYear(), start.getMonth(), 1, 12); isoDay(d) <= D.today; d = new Date(d.getFullYear(), d.getMonth() + 1, 1, 12)) {
+    const last = new Date(d.getFullYear(), d.getMonth() + 1, 0, 12);
+    months.push({ first: isoDay(d), last: isoDay(last), next: isoDay(new Date(d.getFullYear(), d.getMonth() + 1, 1, 12)), date: d, month: true,
+      name: d.toLocaleDateString("en-US", { month: "long", year: "numeric" }) });
+  }
+  return months;
+}
+function uniqueInMonth(m, slot) {
+  const u = m.unique, upTo = day => {  // the total when that day began
+    if (day > D.today) return u.now;
+    if (m.created >= day) return 0;
+    if (day in u.months) return u.months[day];
+    return u.now - sum(Object.keys(u.days).filter(d => d >= day).map(d => u.days[d]));
+  };
+  return upTo(slot.next) - upTo(slot.first);
+}
 
 // The text under a slot, or "" where there is no room for one.
 function axisLabel(all, i, width) {
@@ -322,10 +347,11 @@ function axisLabel(all, i, width) {
 }
 
 function draw(box, metric, bars, all, p) {
-  const W = box.clientWidth, H = 140, L = 36, B = 20, T = 8, plot = H - B - T;
+  const W = box.clientWidth, H = 140, B = 20, T = 8, plot = H - B - T;
   const peak = Math.max(1, ...bars), low = Math.min(0, ...bars);
   const mag = 10 ** Math.floor(Math.log10(peak));
   const top = [1, 2, 4, 6, 8, 10].map(k => k * mag).find(v => v >= peak);
+  const L = Math.max(36, 10 + 7 * num(top).length);  // room for the longest number
   const y = v => T + plot * (top - v) / (top - low);
   const slot = (W - L) / bars.length, w = Math.min(24, Math.max(1, slot - 2));
   const svg = shape("svg", { height: H, viewBox: `0 0 ${W} ${H}`, tabindex: 0, role: "img",
@@ -447,7 +473,7 @@ function render() {
   const p = period;
   history.replaceState(null, "", `#${p.n},${p.unit},${id}`);
   const mods = id ? D.mods.filter(m => m.id === id) : D.mods, one = id && mods[0];
-  const all = slots(p), bars = {};
+  const all = slots(p), bars = {}, months = uniqueMonths(all);
   $("title").textContent = one ? one.name : "All mods";
   $("crumbs").replaceChildren(el("a", { href: PROFILE, target: "_blank", rel: "noopener" }, "dCharisma1"),
     one ? ` / ${one.game}` : ` / ${mods.length} mods`);
@@ -458,17 +484,24 @@ function render() {
   $("metrics").replaceChildren();
   for (const k in METRICS) {
     $("n-" + k).textContent = num(sum(mods.map(m => m[k].now)));
+    const byMonth = k === "unique" && months, shown = byMonth || all;
     bars[k] = all.map(s => wasRead(k, s) ? sum(mods.map(m => gainIn(m[k], s))) : null);
+    const drawn = byMonth ? months.map(s => sum(mods.map(m => uniqueInMonth(m, s)))) : bars[k];
+    const when = byMonth ? "since " + months[0].date.toLocaleDateString("en-US", { month: "long" }) + ", by whole month" : span(k, all, p);
     const chart = el("div", { className: "chart" });
     const key = el("span", { className: "key" });
     key.style.background = `var(--${k})`;
     $("metrics").append(el("div", { className: "metric" },
-      el("div", {}, el("h2", {}, key, METRICS[k].name), el("div", { className: "big" }, signed(sum(bars[k]))),
-        el("div", { className: "quiet" }, span(k, all, p)),
+      el("div", {}, el("h2", {}, key, METRICS[k].name), el("div", { className: "big" }, signed(sum(drawn))),
+        el("div", { className: "quiet" }, when),
         el("div", { className: "last" }, lastText(k, mods)),
         trendText(k, mods)),
       chart));
-    draw(chart, k, bars[k], all, p);
+    if (drawn.some(v => v)) draw(chart, k, drawn, shown, byMonth ? { name: "whole months since " + months[0].name } : p);
+    else chart.append(el("p", { className: "empty" }, when.startsWith("since") && k === "unique"
+      ? `None counted since tracking began on ${new Date(D.started.unique * 1000).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}. ` +
+        "Nexus has no older daily numbers for unique downloads. Choose 1 month or more to see them by month."
+      : when.startsWith("since") ? "None since tracking began." : `None in the ${p.name}.`));
   }
   const heads = Object.values(METRICS).map(m => el("th", { scope: "col" }, m.name));
   $("mods").replaceChildren(
@@ -478,7 +511,7 @@ function render() {
         m.picture ? el("img", { className: "thumb", src: m.picture.replace("/images/", "/images/thumbnails/"), alt: "", loading: "lazy" }) : el("div", { className: "thumb" }),
         el("div", {}, el("a", { href: m.url, target: "_blank", rel: "noopener" }, m.name), el("div", { className: "quiet" }, m.game)))),
       ...Object.keys(METRICS).map(k => {
-        const g = gain(m[k], all);
+        const g = k === "unique" && months ? 0 : gain(m[k], all);  // whole months do not match the period beside it
         const td = el("td", {}, num(m[k].now), g ? el("span", { className: "gain", title: span(k, all, p) }, "  " + signed(g)) : "",
           el("div", { className: "quiet" }, lastText(k, [m])), k === "total" ? "" : trendText(k, [m], true));
         td.dataset.label = METRICS[k].name;
@@ -503,10 +536,11 @@ let touched = 0;
 for (const id of ["amount", "unit", "mod"]) $(id).addEventListener("input", () => { touched = Date.now(); render(); });
 $("home").onclick = e => { e.preventDefault(); $("mod").value = ""; render(); scrollTo(0, 0); };
 if (D.checked) $("checked").append(agoText("Nexus checked ", D.checked));
-$("note").textContent = `Tracking since ${new Date(D.started.endorsements * 1000).toLocaleString()}; daily downloads before that come from Nexus. ` +
-  `Bold numbers in the table are the gain in the time you picked. Total downloads and endorsements are read live every ${D.web ? "10 minutes or so" : "5 minutes"}, so the total ` +
+$("note").textContent = `Exact download times since ${new Date(D.started.total * 1000).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}; ` +
+  "daily downloads before that and the time of every endorsement come from Nexus. Unique downloads before that are only known by month. " +
+  `Bold numbers in the table are the gain in the time you picked. Total downloads and endorsements are read live every ${D.web ? "10 minutes or so" : "5 minutes"}, so they ` +
   "can be ahead of the mod page. Nexus updates unique downloads much less often. Trends compare the last 7 full days with the 7 before (132 vs 173 means 132 this week, 173 last week); " +
-  "for unique downloads and endorsements they appear after 14 days of tracking. Shaded times have no reading; their gains land in the next one.";
+  "for unique downloads they appear after 14 days of tracking. Shaded times have no reading; their gains land in the next one.";
 render();
 addEventListener("resize", () => { render(); if ($("trend").open) redrawTrend(); });
 $("trend").addEventListener("click", e => { if (e.target === $("trend")) $("trend").close(); });  // a click beside it

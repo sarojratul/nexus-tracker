@@ -25,11 +25,13 @@ CSV = "https://staticstats.nexusmods.com/live_download_counts/mods/%d.csv"
 DAILY = "https://staticstats.nexusmods.com/mod_monthly_stats/%d/%d.json"  # downloads per day, made once a day
 # shortcut: one page of 50 mods, add paging when there are more than 50
 QUERY = """{ mods(count:50, filter:{uploaderId:[{value:"%d",op:EQUALS}]}) {
-  totalCount nodes { modId name pictureUrl downloads endorsements createdAt game { id name domainName } } } }""" % UPLOADER
+  totalCount nodes { modId name pictureUrl downloads createdAt game { id name domainName } } } }""" % UPLOADER
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mods(game INT, id INT, name TEXT, game_name TEXT, url TEXT, created INT, PRIMARY KEY(game, id));
 CREATE TABLE IF NOT EXISTS pictures(game INT, id INT, url TEXT, PRIMARY KEY(game, id));
+CREATE TABLE IF NOT EXISTS endorsed(game INT, id INT, t INT);
+CREATE TABLE IF NOT EXISTS unique_month(game INT, id INT, day TEXT, total INT, PRIMARY KEY(game, id, day));
 CREATE TABLE IF NOT EXISTS counts(game INT, id INT, metric TEXT, t INT, value INT, PRIMARY KEY(game, id, metric, t));
 CREATE TABLE IF NOT EXISTS readings(metric TEXT, t INT, PRIMARY KEY(metric, t));
 CREATE TABLE IF NOT EXISTS daily(game INT, id INT, day TEXT, value INT, PRIMARY KEY(game, id, day));
@@ -54,9 +56,35 @@ def record(db, game, mod, metric, t, value):
             db.execute("INSERT INTO counts VALUES(?,?,?,?,0)", (game, mod, metric, created))
     elif t <= old[0] or value == old[1]:  # an older cached copy, or no change
         return
-    elif value < old[1] and metric != "endorsements":  # downloads never go down: a source that lags
+    elif value < old[1]:  # downloads never go down: a source that lags
         return
     db.execute("INSERT INTO counts VALUES(?,?,?,?,?)", (game, mod, metric, t, value))
+
+
+def read_endorsements(db, keys):
+    """Nexus lists the time of every endorsement since the upload, so the whole history is read each time.
+    An endorsement that was taken back is no longer in the list."""
+    times, after = {k: [] for k in keys}, {k: "" for k in keys}
+    while after:
+        query = "{ %s }" % " ".join(
+            'm%d_%d: modEndorsers(modUid:"%d", first:100%s) { pageInfo { hasNextPage endCursor } edges { endorsedAt } }'
+            % (*k, k[0] << 32 | k[1], ', after:"%s"' % cursor if cursor else "") for k, cursor in after.items())
+        reply = json.loads(fetch(API, json.dumps({"query": query}).encode())[1])
+        if reply.get("errors"):
+            raise RuntimeError(reply["errors"][0]["message"])
+        for k in list(after):
+            page = reply["data"]["m%d_%d" % k]
+            times[k] += [iso_time(e["endorsedAt"]) for e in page["edges"]]
+            after[k] = page["pageInfo"]["endCursor"]
+            if not page["pageInfo"]["hasNextPage"]:
+                del after[k]
+    for k, all_times in times.items():
+        db.execute("DELETE FROM endorsed WHERE game=? AND id=?", k)
+        db.executemany("INSERT INTO endorsed VALUES(?,?,?)", [(*k, t) for t in all_times])
+
+
+def iso_time(text):
+    return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp())
 
 
 def poll(db):
@@ -71,13 +99,16 @@ def poll(db):
         db.execute("INSERT OR REPLACE INTO mods VALUES(?,?,?,?,?,?)", (
             int(g["id"]), m["modId"], m["name"], g["name"],
             "https://www.nexusmods.com/%s/mods/%d" % (g["domainName"], m["modId"]),
-            int(datetime.fromisoformat(m["createdAt"].replace("Z", "+00:00")).timestamp())))
+            iso_time(m["createdAt"])))
         if (m["pictureUrl"] or "").startswith("https://"):
             db.execute("INSERT OR REPLACE INTO pictures VALUES(?,?,?)", (int(g["id"]), m["modId"], m["pictureUrl"]))
-        record(db, int(g["id"]), m["modId"], "endorsements", now, m["endorsements"])
 
     errors = []
-    readings = {("endorsements", now), ("total", now)}
+    readings = {("total", now)}
+    try:
+        read_endorsements(db, [(int(m["game"]["id"]), m["modId"]) for m in mods])
+    except Exception as e:
+        errors.append("endorsements: %s" % e)
     page_total = {}
     for game in sorted({int(m["game"]["id"]) for m in mods}):
         try:
@@ -97,13 +128,16 @@ def poll(db):
         record(db, *key, "total", now, max(m["downloads"], page_total.get(key, 0)))
 
     last_daily = db.execute("SELECT MAX(t) FROM readings WHERE metric='daily'").fetchone()[0] or 0
-    if now - last_daily > 6 * 3600:
+    if now - last_daily > 6 * 3600 or not db.execute("SELECT 1 FROM unique_month").fetchone():
         for m in mods:
             key = int(m["game"]["id"]), m["modId"]
             try:
                 stats = json.loads(fetch(DAILY % key)[1])
                 db.executemany("INSERT OR REPLACE INTO daily VALUES(?,?,?,?)",
                                [(*key, day, n) for day, n in stats["mod_daily_counts"].items()])
+                # The total of unique downloads on the first of each month, all that is known from before tracking.
+                db.executemany("INSERT OR REPLACE INTO unique_month VALUES(?,?,?,?)",
+                               [(*key, day, n) for day, n in stats["mod_monthly_unique_downloads"].items()])
                 db.execute("INSERT OR REPLACE INTO daily_total VALUES(?,?,?,?)",
                            (*key, stats["last_updated"][:10], stats["total_downloads"]))
             except Exception as e:
@@ -147,27 +181,33 @@ def summary(db, now):
     since = now - DAYS * 86400
     today = date.fromisoformat(local_day(now))
     started = {m: db.execute("SELECT MIN(t) FROM readings WHERE metric=?", (m,)).fetchone()[0] for m in METRICS}
+    started["endorsements"] = 0  # known since the upload
     pictures = {(game, mod): url for game, mod, url in db.execute("SELECT * FROM pictures")}
     mods = []
     for game, mod, name, game_name, url, created in db.execute("SELECT * FROM mods").fetchall():
         out = {"id": "%d-%d" % (game, mod), "name": name, "game": game_name, "url": url, "created": local_day(created),
                "picture": pictures.get((game, mod))}
         for metric in METRICS:
-            rows = db.execute("SELECT t, value FROM counts WHERE game=? AND id=? AND metric=? ORDER BY t",
-                              (game, mod, metric)).fetchall()
-            events = [[t, value - before] for (_, before), (t, value) in zip(rows, rows[1:])]
-            count = rows[-1][1] if rows else None
+            if metric == "endorsements":
+                events = [[t, 1] for (t,) in db.execute("SELECT t FROM endorsed WHERE game=? AND id=? ORDER BY t", (game, mod))]
+                count = len(events)
+            else:
+                rows = db.execute("SELECT t, value FROM counts WHERE game=? AND id=? AND metric=? ORDER BY t",
+                                  (game, mod, metric)).fetchall()
+                events = [[t, value - before] for (_, before), (t, value) in zip(rows, rows[1:])]
+                count = rows[-1][1] if rows else None
             days = per_day(db, game, mod, metric, events, count or 0)
-            first = created if metric == "total" else max(created, started[metric] or now)
+            first = max(created, started["unique"] or now) if metric == "unique" else created
             out[metric] = {
                 "now": count, "last": max((t for t, gain in events if gain > 0), default=None),
                 "events": [e for e in events if e[0] > since],
                 "days": {d: n for d, n in sorted(days.items()) if n},
                 "trend": week_trend(days, local_day(first), today)}
+        out["unique"]["months"] = dict(db.execute("SELECT day, total FROM unique_month WHERE game=? AND id=?", (game, mod)))
         mods.append(out)
     mods.sort(key=lambda m: -(m["total"]["now"] or 0))
     read = {m: [t for (t,) in db.execute("SELECT t FROM readings WHERE metric=? AND t>? ORDER BY t", (m, since))]
-            for m in METRICS}
+            for m in ("total", "unique")}
     return {"now": now, "today": today.isoformat(), "started": started, "read": read, "mods": mods}
 
 
@@ -191,7 +231,7 @@ def main():
     data = summary(db, int(time.time()))
     data["errors"] = errors
     data["web"] = "--web" in sys.argv  # run by GitHub for the webpage, not by this PC
-    data["checked"] = db.execute("SELECT MAX(t) FROM readings WHERE metric='endorsements'").fetchone()[0]
+    data["checked"] = db.execute("SELECT MAX(t) FROM readings WHERE metric='total'").fetchone()[0]
     write_page(data)
     if errors and sys.stderr:  # pythonw has no console
         print("\n".join(errors), file=sys.stderr)
@@ -205,7 +245,7 @@ def test():
     base = int(datetime(2026, 3, 20, 8).timestamp())
     db.execute("INSERT INTO mods VALUES(1, 1, 'old', 'G', '', ?)", (base - 40 * 24 * h,))
     db.execute("INSERT INTO mods VALUES(1, 2, 'new', 'G', '', ?)", (base + h,))
-    db.executemany("INSERT INTO readings VALUES(?, ?)", [("total", base), ("endorsements", base)])
+    db.executemany("INSERT INTO readings VALUES(?, ?)", [("total", base), ("unique", base)])
     record(db, 1, 1, "total", base, 100)
     record(db, 1, 1, "total", base + 10, 100)         # no change
     record(db, 1, 1, "total", base + h, 103)          # +3
@@ -213,8 +253,7 @@ def test():
     record(db, 1, 1, "total", base + h + 60, 105)     # +2
     record(db, 1, 1, "total", base + 2 * h, 104)      # downloads never go down
     record(db, 1, 2, "total", base + 2 * h, 7)        # uploaded after the start: all 7 count
-    for t, n in ((0, 5), (h, 6), (2 * h, 5)):         # endorsed, then taken back
-        record(db, 1, 1, "endorsements", base + t, n)
+    db.executemany("INSERT INTO endorsed VALUES(1, 1, ?)", [(base - 20 * 24 * h,), (base - 24 * h,), (base + h,)])
     # Nexus: 10 a day on March 6 to 12, 5 a day on 13 to 19, 2 so far on the 20th, 98 in all by then.
     db.executemany("INSERT INTO daily VALUES(1, 1, ?, ?)",
                    [("2026-03-%02d" % d, 10 if d < 13 else 5 if d < 20 else 2) for d in range(6, 21)])
@@ -224,8 +263,10 @@ def test():
     assert (old["total"]["now"], old["total"]["last"]) == (105, base + h + 60)
     assert old["total"]["days"]["2026-03-20"] == 2 + 105 - 98
     assert old["total"]["trend"] == [35, 70]
-    assert old["endorsements"]["last"] == base + h and old["endorsements"]["events"][1] == [base + 2 * h, -1]
-    assert old["endorsements"]["trend"] is None and new["total"]["trend"] is None
+    assert old["endorsements"]["now"] == 3 and old["endorsements"]["last"] == base + h
+    assert old["endorsements"]["events"] == [[base - 24 * h, 1], [base + h, 1]] and old["endorsements"]["trend"] == [1, 0]
+    assert len(old["endorsements"]["days"]) == 3
+    assert old["unique"]["trend"] is None and new["total"]["trend"] is None
     assert new["total"]["events"] == [[base + 2 * h, 7]] and new["unique"]["now"] is None
     print("ok")
 
