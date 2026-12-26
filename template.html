@@ -95,6 +95,21 @@ tr.picked td { background: var(--off); }
 .gain { font-weight: 600; }
 .trend { font-size: 13px; }
 .spark { display: inline-block; width: 150px; height: 30px; margin-bottom: 2px; }
+.expand { display: block; margin-left: auto; padding: 4px; border: 1px solid transparent; border-radius: 4px; background: none; cursor: pointer; font-size: 0; }
+.expand:hover { border-color: var(--axis); background: var(--raised); }
+dialog { width: min(920px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: auto; padding: 20px; color: var(--ink); background: var(--surface); border: 1px solid var(--axis); border-radius: 4px; }
+dialog::backdrop { background: rgb(0 0 0 / .7); }
+.top { display: flex; align-items: flex-start; gap: 14px; }
+.top > div { flex: 1; min-width: 0; }
+.top h2 { font-size: 20px; }
+.plain { font: inherit; font-size: 14px; color: var(--ink); background: var(--raised); border: 1px solid var(--axis); border-radius: 4px; padding: 8px 14px; cursor: pointer; }
+.plain:hover { border-color: var(--ink-2); }
+.plain[aria-pressed="true"] { background: var(--button); border-color: var(--button); color: #0f0f10; font-weight: 600; }
+.pick { display: flex; gap: 8px; margin: 18px 0 12px; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 14px 20px; margin: 18px 0; }
+.facts dt { font-size: 13px; color: var(--ink-2); }
+.facts dd { margin: 0; font-size: 22px; font-weight: 600; }
+.facts small { display: block; font-size: 13px; font-weight: 400; color: var(--ink-2); }
 details { margin-top: 16px; }
 summary { cursor: pointer; font-size: 14px; color: var(--primary); }
 details .scroll { max-height: 420px; overflow: auto; }
@@ -130,6 +145,9 @@ footer p { max-width: 80ch; margin: 0 0 10px; }
   #mods td[data-label]::before { content: attr(data-label); display: block; font-size: 12px; color: var(--ink-2); }
   .mod { min-width: 0; }
   .spark { display: block; }
+  .expand { margin: 0 0 0 -4px; border-color: var(--grid); }
+  dialog { padding: 14px; }
+  .top .thumb { display: none; }
 }
 </style>
 </head>
@@ -163,6 +181,7 @@ footer p { max-width: 80ch; margin: 0 0 10px; }
   <section class="scroll"><table id="mods"></table></section>
   <details><summary>The charts as a table</summary><section class="scroll"><table id="hourly"></table></section></details>
 </main>
+<dialog id="trend" aria-labelledby="trend-name"></dialog>
 <footer><div class="wrap quiet">
   <p id="note"></p>
   <p>A fan page by <a href="https://www.nexusmods.com/profile/dCharisma1/mods">dCharisma1</a>, not run by or connected to Nexus Mods. The Nexus Mods name and logo belong to their owner.</p>
@@ -371,6 +390,54 @@ function spark(m) {
   return svg;
 }
 
+// The large view behind a mod's small trend graph.
+let redrawTrend = null;
+function openTrend(m, count = 30) {
+  const box = $("trend"), at = n => { const d = dayDate(D.today); d.setDate(d.getDate() - n); return isoDay(d); };
+  const age = Math.round((dayDate(D.today) - dayDate(m.created)) / 86400000);  // full days before today
+  const on = day => m.total.days[day] || 0;
+  const full = Array.from({ length: age }, (_, i) => at(i + 1));  // yesterday first
+  const best = [D.today, ...full].reduce((a, b) => on(b) > on(a) ? b : a);
+  const recent = full.slice(0, 30), average = recent.length ? sum(recent.map(on)) / recent.length : null;
+
+  const weeks = [];
+  for (let i = 0; i < full.length; i += 7) weeks.push(full.slice(i, i + 7));
+  const rows = weeks.map((w, i) => {
+    const n = sum(w.map(on)), next = weeks[i + 1], before = next && next.length === 7 ? sum(next.map(on)) : null;
+    const change = before === null ? "" : n === before ? "same" : before ? (n > before ? "\u25B2 " : "\u25BC ") + Math.round(Math.abs(n - before) / before * 100) + "%" : "\u25B2 from 0";
+    const dates = w.length === 1 ? dayName(w[0]) : `${dayName(w[w.length - 1])} to ${dayName(w[0])}`;
+    return el("tr", {}, el("td", {}, dates), el("td", {}, num(n)), el("td", {}, (n / w.length).toFixed(1)), el("td", {}, change));
+  });
+
+  const fact = (name, value, note) => el("div", {}, el("dt", {}, name), el("dd", {}, value, el("small", {}, note)));
+  const week = m.total.trend;
+  const chart = el("div", { className: "chart" }), since = Math.max(1, age + 1), shown = count ? Math.min(count, since) : since;
+  const choice = (text, n) => {
+    const b = el("button", { type: "button", className: "plain", onclick: () => { openTrend(m, n); $("trend").querySelector('[aria-pressed="true"]').focus(); } }, text);
+    b.setAttribute("aria-pressed", n === count);
+    return b;
+  };
+  const all = daySlots(shown), period = { name: count && since > count ? `last ${count} days` : `${num(since)} days since the upload` };
+  box.replaceChildren(
+    el("div", { className: "top" },
+      m.picture ? el("img", { className: "thumb", src: m.picture.replace("/images/", "/images/thumbnails/"), alt: "" }) : "",
+      el("div", {}, el("h2", { id: "trend-name" }, m.name), el("div", { className: "quiet" }, "Downloads over time, uploaded " + dayName(m.created))),
+      el("button", { type: "button", className: "plain", onclick: () => box.close() }, "Close")),
+    since > 30 ? el("div", { className: "pick" }, choice("Last 30 days", 30), choice("Since upload", 0)) : el("div", { className: "pick" }),
+    chart,
+    el("dl", { className: "facts" },
+      week ? fact("Last 7 full days", num(week[0]), `${num(week[1])} in the 7 before`) : "",
+      fact("Today so far", num(on(D.today)), average === null ? "first day" : `${average.toFixed(1)} on an average day`),
+      fact("Best day", num(on(best)), best === D.today ? "today" : longDay(dayDate(best))),
+      fact("All time", num(m.total.now), `in ${num(since)} ${since === 1 ? "day" : "days"}`)),
+    rows.length ? el("div", { className: "scroll" }, el("table", {},
+      el("thead", {}, el("tr", {}, ...["Week", "Downloads", "Per day", "Change"].map(t => el("th", { scope: "col" }, t)))), el("tbody", {}, ...rows))) : "",
+    el("p", { className: "quiet" }, "Weeks are counted back from yesterday. Change is left out when the week before is not a full 7 days. Average day is over the last 30 full days, or since the upload for a newer mod."));
+  if (!box.open) box.showModal();
+  redrawTrend = () => draw(chart, "total", all.map(s => gainIn(m.total, s)), all, period);
+  redrawTrend();
+}
+
 let period = { n: 24, unit: "hours", sec: 86400, name: "last 24 hours" };
 function render() {
   const typed = readPeriod(), id = $("mod").value;
@@ -417,7 +484,7 @@ function render() {
         td.dataset.label = METRICS[k].name;
         return td;
       }),
-      el("td", {}, spark(m), trendText("total", [m], true) || el("div", { className: "trend" }, "new, uploaded " + dayName(m.created)))))));
+      el("td", {}, el("button", { type: "button", className: "expand", title: "Show the details", ariaLabel: "Show the download trend of " + m.name, onclick: () => openTrend(m) }, spark(m)), trendText("total", [m], true) || el("div", { className: "trend" }, "new, uploaded " + dayName(m.created)))))));
   $("mods").querySelectorAll("td:last-child").forEach(td => td.dataset.label = "Download trend, 30 days");
   $("hourly").replaceChildren(
     el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Time"), ...heads.map(h => h.cloneNode(true)))),
@@ -441,12 +508,13 @@ $("note").textContent = `Tracking since ${new Date(D.started.endorsements * 1000
   "can be ahead of the mod page. Nexus updates unique downloads much less often. Trends compare the last 7 full days with the 7 before (132 vs 173 means 132 this week, 173 last week); " +
   "for unique downloads and endorsements they appear after 14 days of tracking. Shaded times have no reading; their gains land in the next one.";
 render();
-addEventListener("resize", render);
+addEventListener("resize", () => { render(); if ($("trend").open) redrawTrend(); });
+$("trend").addEventListener("click", e => { if (e.target === $("trend")) $("trend").close(); });  // a click beside it
 addEventListener("hashchange", () => location.reload());  // a saved link opened in this tab
 setInterval(tick, 10000);
 // Look for a newer page once this one is 5 minutes old, but not under the reader's finger.
 setInterval(() => {
-  if (!document.hidden && Date.now() - touched > 60000 && Date.now() / 1000 - D.checked > 300 && !document.querySelector(".tip:not([hidden]), details[open]")) location.reload();
+  if (!document.hidden && Date.now() - touched > 60000 && Date.now() / 1000 - D.checked > 300 && !document.querySelector(".tip:not([hidden]), details[open], dialog[open]")) location.reload();
 }, 60000);
 </script>
 </body>
