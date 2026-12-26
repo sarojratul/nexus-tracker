@@ -1,0 +1,53 @@
+name: Track
+on:
+  schedule:
+    - cron: "3-59/10 * * * *"
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+  actions: write
+concurrency: track
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      TZ: Etc/GMT+6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: data
+          path: data
+      - name: Read Nexus
+        run: |
+          test -s data/history.sqlite   # never start over by accident
+          python3 tracker.py --test
+          python3 tracker.py --web || echo "Problem noted on the page"
+          mkdir site && mv tracker.html site/index.html
+      - name: Save the history
+        working-directory: data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add history.sqlite
+          # One commit that is replaced each time, so the repo does not grow by a database every run.
+          git commit --amend --reset-author -qm "Update the history"
+          git push -q --force origin HEAD:data
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+      - name: Keep the timer on
+        # GitHub switches timers off in public repos after 60 quiet days; this restarts that count.
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/track.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
