@@ -25,10 +25,11 @@ CSV = "https://staticstats.nexusmods.com/live_download_counts/mods/%d.csv"
 DAILY = "https://staticstats.nexusmods.com/mod_monthly_stats/%d/%d.json"  # downloads per day, made once a day
 # shortcut: one page of 50 mods, add paging when there are more than 50
 QUERY = """{ mods(count:50, filter:{uploaderId:[{value:"%d",op:EQUALS}]}) {
-  totalCount nodes { modId name downloads endorsements createdAt game { id name domainName } } } }""" % UPLOADER
+  totalCount nodes { modId name pictureUrl downloads endorsements createdAt game { id name domainName } } } }""" % UPLOADER
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mods(game INT, id INT, name TEXT, game_name TEXT, url TEXT, created INT, PRIMARY KEY(game, id));
+CREATE TABLE IF NOT EXISTS pictures(game INT, id INT, url TEXT, PRIMARY KEY(game, id));
 CREATE TABLE IF NOT EXISTS counts(game INT, id INT, metric TEXT, t INT, value INT, PRIMARY KEY(game, id, metric, t));
 CREATE TABLE IF NOT EXISTS readings(metric TEXT, t INT, PRIMARY KEY(metric, t));
 CREATE TABLE IF NOT EXISTS daily(game INT, id INT, day TEXT, value INT, PRIMARY KEY(game, id, day));
@@ -71,6 +72,8 @@ def poll(db):
             int(g["id"]), m["modId"], m["name"], g["name"],
             "https://www.nexusmods.com/%s/mods/%d" % (g["domainName"], m["modId"]),
             int(datetime.fromisoformat(m["createdAt"].replace("Z", "+00:00")).timestamp())))
+        if (m["pictureUrl"] or "").startswith("https://"):
+            db.execute("INSERT OR REPLACE INTO pictures VALUES(?,?,?)", (int(g["id"]), m["modId"], m["pictureUrl"]))
         record(db, int(g["id"]), m["modId"], "endorsements", now, m["endorsements"])
 
     errors = []
@@ -144,9 +147,11 @@ def summary(db, now):
     since = now - DAYS * 86400
     today = date.fromisoformat(local_day(now))
     started = {m: db.execute("SELECT MIN(t) FROM readings WHERE metric=?", (m,)).fetchone()[0] for m in METRICS}
+    pictures = {(game, mod): url for game, mod, url in db.execute("SELECT * FROM pictures")}
     mods = []
     for game, mod, name, game_name, url, created in db.execute("SELECT * FROM mods").fetchall():
-        out = {"id": "%d-%d" % (game, mod), "name": name, "game": game_name, "url": url, "created": local_day(created)}
+        out = {"id": "%d-%d" % (game, mod), "name": name, "game": game_name, "url": url, "created": local_day(created),
+               "picture": pictures.get((game, mod))}
         for metric in METRICS:
             rows = db.execute("SELECT t, value FROM counts WHERE game=? AND id=? AND metric=? ORDER BY t",
                               (game, mod, metric)).fetchall()
@@ -157,7 +162,7 @@ def summary(db, now):
             out[metric] = {
                 "now": count, "last": max((t for t, gain in events if gain > 0), default=None),
                 "events": [e for e in events if e[0] > since],
-                "days": {d: n for d, n in sorted(days.items())[-60:]},
+                "days": {d: n for d, n in sorted(days.items()) if n},
                 "trend": week_trend(days, local_day(first), today)}
         mods.append(out)
     mods.sort(key=lambda m: -(m["total"]["now"] or 0))
